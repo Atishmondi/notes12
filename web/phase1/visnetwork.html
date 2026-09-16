@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Note124 Phase 1 prototype — vis-network</title>
+<!--
+  Minimal standalone prototype (no build step). Open directly in a browser
+  (needs internet for the CDN script).
+  Payloads below mirror web/phase1/samples/*.json.
+  Interactions: drag background to pan, scroll to zoom (on-screen nav buttons
+  included), click a node to see its description and toggle expand/collapse.
+-->
+<script src="https://unpkg.com/vis-network@9/standalone/umd/vis-network.min.js"></script>
+<style>
+  body { font-family: sans-serif; margin: 0; display: flex; height: 100vh; }
+  #net { flex: 1; background: #111; }
+  #side { width: 300px; padding: 12px; background: #1c1c1c; color: #eee; overflow: auto; }
+  #side h2 { font-size: 16px; margin: 0 0 8px; }
+  #side .meta { color: #aaa; font-size: 12px; margin-bottom: 8px; }
+  #side .desc { font-size: 13px; line-height: 1.4; }
+  select, button { margin: 8px 4px 8px 0; }
+</style>
+</head>
+<body>
+<div id="net"></div>
+<div id="side">
+  <h2 id="docTitle"></h2>
+  <div class="meta" id="docMeta"></div>
+  <select id="sample"></select><br>
+  <button id="reset">Reset view</button>
+  <button id="expandAll">Expand all</button>
+  <hr>
+  <div id="nodeInfo">Click a node to inspect it (click again to expand/collapse).</div>
+</div>
+<script>
+"use strict";
+const SAMPLES = {
+  photosynthesis_graph: {"map_type":"graph","nodes":[{"description":"The process by which plants convert light energy into chemical energy.","id":"photosynthesis","label":"Photosynthesis","type":"process"},{"description":"Green pigment that absorbs light for photosynthesis.","id":"chlorophyll","label":"Chlorophyll","type":"pigment"},{"description":"First stage of photosynthesis, powered directly by light.","id":"light_dependent_reactions","label":"Light-dependent reactions","type":"stage"},{"description":"Second stage that builds sugars using captured energy.","id":"calvin_cycle","label":"Calvin cycle","type":"stage"},{"description":"Energy carriers produced by the light reactions.","id":"atp_nadph","label":"ATP and NADPH","type":"molecule"},{"description":"Raw material split to release electrons and oxygen.","id":"water","label":"Water","type":"input"},{"description":"Byproduct released when water is split.","id":"oxygen","label":"Oxygen","type":"output"},{"description":"Sugars synthesized as the end product.","id":"carbohydrates","label":"Carbohydrates","type":"output"}],"relationships":[{"directed":true,"source":"photosynthesis","target":"chlorophyll","type":"utilizes"},{"directed":true,"source":"photosynthesis","target":"light_dependent_reactions","type":"contains_stage"},{"directed":true,"source":"photosynthesis","target":"calvin_cycle","type":"contains_stage"},{"directed":true,"source":"chlorophyll","target":"light_dependent_reactions","type":"captures_energy_for"},{"directed":true,"source":"light_dependent_reactions","target":"water","type":"splits"},{"directed":true,"source":"light_dependent_reactions","target":"oxygen","type":"releases"},{"directed":true,"source":"light_dependent_reactions","target":"atp_nadph","type":"produces"},{"directed":true,"source":"atp_nadph","target":"calvin_cycle","type":"fuels"},{"directed":true,"source":"calvin_cycle","target":"carbohydrates","type":"synthesizes"}],"summary":"How plants convert light energy, water, and carbon dioxide into food and oxygen.","title":"Photosynthesis Process"},
+  apple_timeline: {"map_type":"timeline","nodes":[{"description":"Apple launches the first iPhone, redefining the smartphone.","id":"iphone_2007","label":"iPhone (2007)","type":"milestone"},{"description":"The App Store opens, creating the app economy.","id":"app_store_2008","label":"App Store (2008)","type":"milestone"},{"description":"Apple releases the iPad, defining the modern tablet.","id":"ipad_2010","label":"iPad (2010)","type":"milestone"},{"description":"Apple Watch extends the lineup into wearables.","id":"apple_watch_2015","label":"Apple Watch (2015)","type":"milestone"},{"description":"Apple begins the Mac transition to its own silicon.","id":"apple_silicon_2020","label":"Apple Silicon (2020)","type":"milestone"}],"relationships":[{"directed":true,"source":"iphone_2007","target":"app_store_2008","type":"followed_by"},{"directed":true,"source":"app_store_2008","target":"ipad_2010","type":"followed_by"},{"directed":true,"source":"ipad_2010","target":"apple_watch_2015","type":"followed_by"},{"directed":true,"source":"apple_watch_2015","target":"apple_silicon_2020","type":"followed_by"}],"summary":"Five Apple product milestones from the iPhone to Apple Silicon.","title":"Apple Product Milestones"},
+  exercise_cause_effect: {"map_type":"cause_effect","nodes":[{"description":"Regular physical activity and its downstream effects on the body.","id":"regular_exercise","label":"Regular exercise","type":"habit"},{"description":"Improved heart and lung efficiency from training.","id":"cardiovascular_fitness","label":"Cardiovascular fitness","type":"effect"},{"description":"A stronger heart muscle pumps blood more efficiently.","id":"heart_strength","label":"Heart strength","type":"effect"},{"description":"Better blood flow delivering oxygen to tissues.","id":"circulation","label":"Circulation","type":"effect"},{"description":"Cells respond better to insulin after exercise.","id":"insulin_sensitivity","label":"Insulin sensitivity","type":"effect"},{"description":"Stable blood sugar from improved insulin response.","id":"blood_glucose_regulation","label":"Blood glucose regulation","type":"effect"},{"description":"Strength training that builds muscle tissue.","id":"resistance_training","label":"Resistance training","type":"habit"},{"description":"Increased skeletal muscle from resistance work.","id":"muscle_mass","label":"Muscle mass","type":"effect"},{"description":"Cardio training that builds stamina.","id":"aerobic_exercise","label":"Aerobic exercise","type":"habit"},{"description":"Ability to sustain effort over time.","id":"endurance","label":"Endurance","type":"effect"},{"description":"Rest days and sleep that let the body adapt.","id":"adequate_recovery","label":"Adequate recovery","type":"habit"},{"description":"Training beyond what the body can absorb.","id":"excessive_training","label":"Excessive training","type":"risk"},{"description":"Persistent tiredness and reduced capacity.","id":"fatigue","label":"Fatigue","type":"effect"},{"description":"Overall workout and competition results.","id":"performance","label":"Performance","type":"outcome"}],"relationships":[{"directed":true,"source":"regular_exercise","target":"cardiovascular_fitness","type":"improves"},{"directed":true,"source":"regular_exercise","target":"heart_strength","type":"strengthens"},{"directed":true,"source":"regular_exercise","target":"circulation","type":"improves"},{"directed":true,"source":"heart_strength","target":"cardiovascular_fitness","type":"supports"},{"directed":true,"source":"circulation","target":"cardiovascular_fitness","type":"supports"},{"directed":true,"source":"regular_exercise","target":"insulin_sensitivity","type":"increases"},{"directed":true,"source":"insulin_sensitivity","target":"blood_glucose_regulation","type":"helps_regulate"},{"directed":true,"source":"resistance_training","target":"muscle_mass","type":"increases"},{"directed":true,"source":"aerobic_exercise","target":"endurance","type":"improves"},{"directed":true,"source":"adequate_recovery","target":"excessive_training","type":"prevents"},{"directed":true,"source":"excessive_training","target":"fatigue","type":"increases"},{"directed":true,"source":"excessive_training","target":"performance","type":"reduces"}],"summary":"How exercise improves fitness and health, and how overtraining without recovery hurts performance.","title":"Effects of Exercise and Recovery"},
+  respiration_comparison: {"map_type":"comparison","nodes":[{"description":"Process converting light energy into chemical energy in plants.","id":"photosynthesis","label":"Photosynthesis","type":"process"},{"description":"Process releasing energy from glucose in cells.","id":"cellular_respiration","label":"Cellular respiration","type":"process"},{"description":"Light energy captured by chlorophyll.","id":"sunlight","label":"Sunlight","type":"input"},{"description":"Glucose made by photosynthesis, broken down by respiration.","id":"glucose","label":"Glucose","type":"molecule"},{"description":"Released by photosynthesis, consumed by respiration.","id":"oxygen","label":"Oxygen","type":"molecule"},{"description":"Released by respiration, consumed by photosynthesis.","id":"carbon_dioxide","label":"Carbon dioxide","type":"molecule"}],"relationships":[{"directed":false,"source":"photosynthesis","target":"cellular_respiration","type":"compares_to"},{"directed":true,"source":"sunlight","target":"photosynthesis","type":"input_to"},{"directed":true,"source":"photosynthesis","target":"glucose","type":"produces"},{"directed":true,"source":"photosynthesis","target":"oxygen","type":"releases"},{"directed":true,"source":"glucose","target":"cellular_respiration","type":"input_to"},{"directed":true,"source":"oxygen","target":"cellular_respiration","type":"input_to"},{"directed":true,"source":"cellular_respiration","target":"carbon_dioxide","type":"releases"}],"summary":"Photosynthesis and cellular respiration compared: opposite flows of energy and gases.","title":"Photosynthesis vs Cellular Respiration"}
+};
+
+let nodes = new vis.DataSet([]);
+let edges = new vis.DataSet([]);
+let collapsed = new Set();
+let network = null;
+
+function optionsFor(mapType) {
+  const base = {
+    interaction: { navigationButtons: true, keyboard: true, hover: true },
+    nodes: { shape: "box", margin: 10, font: { color: "#fff" }, color: { background: "#4a86e8", border: "#2c5aa0" } },
+    edges: { color: "#888", font: { color: "#bbb", size: 10 } },
+    physics: { barnesHut: { gravitationalConstant: -4000 } }
+  };
+  if (mapType === "hierarchy" || mapType === "timeline") {
+    base.layout = { hierarchical: { enabled: true, direction: "UD", sortMethod: "directed", nodeSpacing: 140, levelSeparation: 110 } };
+    base.physics = { enabled: false };
+  } else {
+    base.layout = { hierarchical: { enabled: false } };
+  }
+  return base;
+}
+
+function toItems(doc) {
+  const n = doc.nodes.map(x => ({ id: x.id, label: x.label, title: x.label + " [" + x.type + "]<br>" + x.description, ntype: x.type, ndesc: x.description }));
+  const e = doc.relationships.map((r, i) => ({
+    id: "e" + i, from: r.source, to: r.target, label: r.type,
+    arrows: r.directed ? "to" : "", dashes: r.directed ? false : true, directed: r.directed
+  }));
+  return { n, e };
+}
+
+// Descendants via directed-out traversal; undirected edges count both ways.
+function descendants(rootId) {
+  const seen = new Set([rootId]);
+  const queue = [rootId];
+  const out = [];
+  while (queue.length) {
+    const cur = queue.shift();
+    edges.forEach(e => {
+      let next = null;
+      if (e.directed) {
+        if (e.from === cur) next = e.to;
+      } else {
+        next = e.from === cur ? e.to : (e.to === cur ? e.from : null);
+      }
+      if (next && !seen.has(next)) {
+        seen.add(next);
+        out.push(next);
+        queue.push(next);
+      }
+    });
+  }
+  return out;
+}
+
+function setSubtreeHidden(rootId, hidden) {
+  const kids = descendants(rootId);
+  kids.forEach(id => nodes.update({ id, hidden }));
+  edges.forEach(e => {
+    const a = nodes.get(e.from), b = nodes.get(e.to);
+    const hide = hidden && (kids.includes(e.from) || kids.includes(e.to));
+    const show = !hidden && a && b && !a.hidden && !b.hidden;
+    if (hide || show) edges.update({ id: e.id, hidden: hide || false });
+  });
+  return kids.length;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function loadSample(key) {
+  const doc = SAMPLES[key];
+  collapsed = new Set();
+  const items = toItems(doc);
+  nodes = new vis.DataSet(items.n);
+  edges = new vis.DataSet(items.e);
+  if (network) network.destroy();
+  network = new vis.Network(document.getElementById("net"), { nodes, edges }, optionsFor(doc.map_type));
+  network.on("click", params => {
+    const info = document.getElementById("nodeInfo");
+    if (!params.nodes.length) { info.textContent = "Click a node to inspect it."; return; }
+    const id = params.nodes[0];
+    const n = nodes.get(id);
+    if (collapsed.has(id)) {
+      setSubtreeHidden(id, false);
+      collapsed.delete(id);
+      nodes.update({ id, color: { background: "#4a86e8", border: "#2c5aa0" } });
+      info.innerHTML = "<b>" + escapeHtml(n.label) + "</b> expanded.";
+    } else {
+      const count = setSubtreeHidden(id, true);
+      if (count) {
+        collapsed.add(id);
+        nodes.update({ id, color: { background: "#e69138", border: "#a05a1a" } });
+        info.innerHTML = "<b>" + escapeHtml(n.label) + "</b> <span class='meta'>[" + escapeHtml(n.ntype) + "]</span><div class='desc'>" +
+          escapeHtml(n.ndesc) + "</div><div class='meta'>Collapsed " + count + " descendant(s). Click again to expand.</div>";
+      } else {
+        info.innerHTML = "<b>" + escapeHtml(n.label) + "</b> <span class='meta'>[" + escapeHtml(n.ntype) + "]</span><div class='desc'>" +
+          escapeHtml(n.ndesc) + "</div><div class='meta'>Leaf node — nothing to collapse.</div>";
+      }
+    }
+  });
+  document.getElementById("docTitle").textContent = doc.title;
+  document.getElementById("docMeta").textContent =
+    doc.map_type + " · " + doc.nodes.length + " nodes · " + doc.relationships.length + " relationships";
+  document.getElementById("nodeInfo").textContent =
+    doc.summary + " — click a node to inspect it (click again to expand/collapse).";
+}
+
+const sel = document.getElementById("sample");
+Object.keys(SAMPLES).forEach(k => {
+  const o = document.createElement("option");
+  o.value = k; o.textContent = SAMPLES[k].title + " (" + SAMPLES[k].map_type + ")";
+  sel.appendChild(o);
+});
+sel.addEventListener("change", () => loadSample(sel.value));
+document.getElementById("reset").addEventListener("click", () => network && network.fit());
+document.getElementById("expandAll").addEventListener("click", () => {
+  nodes.forEach(n => { if (n.hidden) nodes.update({ id: n.id, hidden: false }); });
+  edges.forEach(e => { if (e.hidden) edges.update({ id: e.id, hidden: false }); });
+  collapsed = new Set();
+});
+loadSample("photosynthesis_graph");
+</script>
+</body>
+</html>
