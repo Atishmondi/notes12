@@ -218,3 +218,218 @@ def test_list_notes_missing_embeddings_respects_limit(conn):
     rows = store.list_notes_missing_embeddings(conn, "alice", limit=2)
     assert [r["id"] for r in rows] == sorted(ids)[:2]
     assert len(store.list_notes_missing_embeddings(conn, "alice")) == 5
+
+
+# --- tag_counts ---
+
+
+def test_tag_counts_ordering_and_counts(conn):
+    _save(conn, "alice", "c1", tags=["alpha", "beta"])
+    _save(conn, "alice", "c2", tags=["beta"])
+    _save(conn, "alice", "c3", tags=["gamma"])
+    assert store.tag_counts(conn, "alice") == [("beta", 2), ("alpha", 1), ("gamma", 1)]
+
+
+def test_tag_counts_scoped_to_user(conn):
+    _save(conn, "alice", "c1", tags=["beta"])
+    _save(conn, "bob", "c2", tags=["beta", "solo"])
+    assert store.tag_counts(conn, "alice") == [("beta", 1)]
+    assert store.tag_counts(conn, "bob") == [("beta", 1), ("solo", 1)]
+    assert store.tag_counts(conn, "carol") == []
+
+
+def test_tag_counts_limit_clamped(conn):
+    _save(conn, "alice", "c1", tags=["beta"])
+    _save(conn, "alice", "c2", tags=["beta"])
+    _save(conn, "alice", "c3", tags=["alpha"])
+    # limit 1 returns only the top tag; 0 clamps to 1
+    assert store.tag_counts(conn, "alice", limit=1) == [("beta", 2)]
+    assert store.tag_counts(conn, "alice", limit=0) == [("beta", 2)]
+    # huge limit clamps to 100 but still returns everything
+    assert store.tag_counts(conn, "alice", limit=1000) == [("beta", 2), ("alpha", 1)]
+    with pytest.raises(ValueError):
+        store.tag_counts(conn, "  ")
+
+
+# --- notes_with_tag ---
+
+
+def test_notes_with_tag_exact_no_substring(conn):
+    recipe_id = _save(conn, "alice", "recipe note", tags=["recipe"])
+    _save(conn, "alice", "recipes note", tags=["recipes"])
+    rows = store.notes_with_tag(conn, "alice", "recipe")
+    assert [r["id"] for r in rows] == [recipe_id]
+    rows_plural = store.notes_with_tag(conn, "alice", "recipes")
+    assert len(rows_plural) == 1
+    assert rows_plural[0]["id"] != recipe_id
+
+
+def test_notes_with_tag_normalized_scoped_ordered(conn):
+    first = _save(conn, "alice", "n1", tags=["Recipe"])
+    second = _save(conn, "alice", "n2", tags=["recipe"])
+    _save(conn, "bob", "bob note", tags=["recipe"])
+    rows = store.notes_with_tag(conn, "alice", "  #RECIPE  ")
+    assert [r["id"] for r in rows] == [second, first]  # id DESC
+    assert all(r["user_id"] == "alice" for r in rows)
+
+
+def test_notes_with_tag_blank_returns_empty(conn):
+    _save(conn, "alice", "n1", tags=["recipe"])
+    assert store.notes_with_tag(conn, "alice", "") == []
+    assert store.notes_with_tag(conn, "alice", "   ") == []
+    assert store.notes_with_tag(conn, "alice", "#") == []
+
+
+def test_notes_with_tag_limit(conn):
+    ids = [_save(conn, "alice", f"n{i}", tags=["t"]) for i in range(3)]
+    rows = store.notes_with_tag(conn, "alice", "t", limit=2)
+    assert [r["id"] for r in rows] == sorted(ids, reverse=True)[:2]
+    assert len(store.notes_with_tag(conn, "alice", "t", limit=0)) == 1
+
+
+# --- update_note_tags ---
+
+
+def test_update_note_tags_normalizes_and_caps(conn):
+    nid = _save(conn, "alice", "tag me", tags=["old"])
+    assert (
+        store.update_note_tags(conn, nid, "alice", [" #B ", "b", "A", "c", "d", "e", "f"]) is True
+    )
+    assert note_to_dict(store.get_note(conn, nid, "alice"))["tags"] == ["b", "a", "c", "d", "e"]
+
+
+def test_update_note_tags_cross_user_and_missing(conn):
+    nid = _save(conn, "alice", "alice note", tags=["old"])
+    assert store.update_note_tags(conn, nid, "bob", ["new"]) is False
+    assert note_to_dict(store.get_note(conn, nid, "alice"))["tags"] == ["old"]
+    assert store.update_note_tags(conn, 999999, "alice", ["x"]) is False
+    assert store.update_note_tags(conn, nid, "alice", []) is True
+    assert note_to_dict(store.get_note(conn, nid, "alice"))["tags"] == []
+
+
+# --- find_exact_duplicate ---
+
+
+def test_find_exact_duplicate_exact_only(conn):
+    first = _save(conn, "alice", "Hello World")
+    second = _save(conn, "alice", "Hello World")
+    row = store.find_exact_duplicate(conn, "alice", "Hello World")
+    assert row is not None
+    assert row["id"] == first  # oldest first
+    assert second != first
+    assert store.find_exact_duplicate(conn, "alice", "hello world") is None  # case differs
+    assert store.find_exact_duplicate(conn, "alice", "Hello") is None  # substring
+    assert store.find_exact_duplicate(conn, "alice", "Hello World!") is None
+    assert store.find_exact_duplicate(conn, "alice", " Hello World ") is None
+
+
+def test_find_exact_duplicate_blank_and_scoping(conn):
+    _save(conn, "alice", "shared content")
+    assert store.find_exact_duplicate(conn, "alice", "") is None
+    assert store.find_exact_duplicate(conn, "alice", "   ") is None
+    assert store.find_exact_duplicate(conn, "alice", None) is None  # type: ignore[arg-type]
+    assert store.find_exact_duplicate(conn, "alice", 123) is None  # type: ignore[arg-type]
+    assert store.find_exact_duplicate(conn, "bob", "shared content") is None  # scoped
+
+
+# --- search_notes_filtered ---
+
+
+def _seed_filtered(c):
+    n1 = store.save_note(
+        c,
+        user_id="alice",
+        original_content="blueberry pancakes",
+        title="Breakfast",
+        tags=["recipe"],
+        note_type="note",
+        created_at="2026-01-01T00:00:00Z",
+    )
+    n2 = store.save_note(
+        c,
+        user_id="alice",
+        original_content="blueberry muffins",
+        title="Brunch",
+        tags=["recipe"],
+        note_type="idea",
+        created_at="2026-06-01T00:00:00Z",
+    )
+    n3 = store.save_note(
+        c,
+        user_id="alice",
+        original_content="blueberry pie",
+        title="Dessert",
+        tags=["dessert"],
+        note_type="note",
+        created_at="2026-06-15T00:00:00Z",
+    )
+    store.save_note(
+        c,
+        user_id="bob",
+        original_content="blueberry secret",
+        title="Bob",
+        tags=["recipe"],
+        note_type="note",
+        created_at="2026-06-01T00:00:00Z",
+    )
+    return n1, n2, n3
+
+
+def test_filtered_base_and_scoping(conn):
+    n1, n2, n3 = _seed_filtered(conn)
+    rows = store.search_notes_filtered(conn, "alice", "blueberry")
+    assert [r["id"] for r in rows] == [n3, n2, n1]
+    assert all(r["user_id"] == "alice" for r in rows)
+
+
+def test_filtered_tag_and_type(conn):
+    n1, n2, _n3 = _seed_filtered(conn)
+    by_tag = store.search_notes_filtered(conn, "alice", "blueberry", tag="recipe")
+    assert [r["id"] for r in by_tag] == [n2, n1]
+    # blank tag is ignored (same as no filter)
+    assert store.search_notes_filtered(conn, "alice", "blueberry", tag="   ") == (
+        store.search_notes_filtered(conn, "alice", "blueberry")
+    )
+    by_type = store.search_notes_filtered(conn, "alice", "blueberry", note_type="idea")
+    assert [r["id"] for r in by_type] == [n2]
+    combo = store.search_notes_filtered(conn, "alice", "blueberry", tag="recipe", note_type="idea")
+    assert [r["id"] for r in combo] == [n2]
+    assert store.search_notes_filtered(conn, "alice", "blueberry", tag="recipes") == []
+
+
+def test_filtered_since_until_half_open(conn):
+    n1, n2, n3 = _seed_filtered(conn)
+    since = store.search_notes_filtered(
+        conn, "alice", "blueberry", since_iso="2026-05-01T00:00:00Z"
+    )
+    assert [r["id"] for r in since] == [n3, n2]
+    until = store.search_notes_filtered(
+        conn, "alice", "blueberry", until_iso="2026-06-01T00:00:00Z"
+    )
+    assert [r["id"] for r in until] == [n1]  # half-open: n2 excluded
+    window = store.search_notes_filtered(
+        conn,
+        "alice",
+        "blueberry",
+        since_iso="2026-05-01T00:00:00Z",
+        until_iso="2026-06-10T00:00:00Z",
+    )
+    assert [r["id"] for r in window] == [n2]
+    full_combo = store.search_notes_filtered(
+        conn,
+        "alice",
+        "blueberry",
+        tag="recipe",
+        note_type="idea",
+        since_iso="2026-05-01T00:00:00Z",
+        until_iso="2026-06-10T00:00:00Z",
+    )
+    assert [r["id"] for r in full_combo] == [n2]
+
+
+def test_filtered_invalid_type_empty_query(conn):
+    _seed_filtered(conn)
+    with pytest.raises(ValueError):
+        store.search_notes_filtered(conn, "alice", "blueberry", note_type="bogus")
+    assert store.search_notes_filtered(conn, "alice", "") == []
+    assert store.search_notes_filtered(conn, "alice", "   ") == []

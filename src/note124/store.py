@@ -17,7 +17,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from note124.models import normalize_tags
+from note124.models import VALID_NOTE_TYPES, normalize_tag, normalize_tags
 
 SCHEMA_VERSION = 2
 
@@ -291,6 +291,135 @@ def search_notes_like(
         """,
         (uid, pattern, pattern, pattern, pattern, pattern, limit),
     )
+    return list(cur.fetchall())
+
+
+def tag_counts(conn: sqlite3.Connection, user_id: str, limit: int = 20) -> list[tuple[str, int]]:
+    """Exact per-tag counts for a user via JSON1, most frequent first.
+
+    Counts each tag value stored in the JSON ``tags`` column. Ordering is
+    count DESC then tag ASC. ``limit`` is clamped to 1..100.
+
+    Malformed-tags risk: ``tags`` is always written by
+    :func:`note124.models.normalize_tags` as valid JSON, so ``json_each``
+    is not expected to hit invalid JSON. Any ``sqlite3`` error (including
+    ``OperationalError`` from ``json_each`` on malformed JSON) propagates
+    to the caller and is never swallowed.
+    """
+    uid = _require_user(user_id)
+    limit = max(1, min(int(limit), 100))
+    cur = conn.execute(
+        "SELECT value AS tag, COUNT(*) AS n FROM notes, json_each(notes.tags)"
+        " WHERE user_id = ? GROUP BY value ORDER BY n DESC, tag ASC LIMIT ?",
+        (uid, limit),
+    )
+    return [(str(r["tag"]), int(r["n"])) for r in cur.fetchall()]
+
+
+def notes_with_tag(
+    conn: sqlite3.Connection, user_id: str, tag: str, limit: int = 10
+) -> list[sqlite3.Row]:
+    """Notes of a user carrying exactly ``tag`` (exact match, no LIKE)."""
+    uid = _require_user(user_id)
+    if not isinstance(tag, str):
+        return []
+    norm = normalize_tag(tag)
+    if not norm:
+        return []
+    limit = max(1, min(int(limit), 100))
+    cur = conn.execute(
+        "SELECT * FROM notes WHERE user_id = ?"
+        " AND EXISTS (SELECT 1 FROM json_each(notes.tags) WHERE value = ?)"
+        " ORDER BY id DESC LIMIT ?",
+        (uid, norm, limit),
+    )
+    return list(cur.fetchall())
+
+
+def update_note_tags(
+    conn: sqlite3.Connection,
+    note_id: int,
+    user_id: str,
+    tags: list[str] | tuple[str, ...] | None,
+) -> bool:
+    """Replace a user's own note tags (normalized + capped)."""
+    uid = _require_user(user_id)
+    normalized = normalize_tags(tags)
+    cur = conn.execute(
+        "UPDATE notes SET tags = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        (json.dumps(normalized, ensure_ascii=False), _utcnow(), note_id, uid),
+    )
+    conn.commit()
+    return cur.rowcount > 0
+
+
+def find_exact_duplicate(
+    conn: sqlite3.Connection, user_id: str, original_content: str
+) -> sqlite3.Row | None:
+    """Oldest note of a user whose ``original_content`` equals exactly."""
+    uid = _require_user(user_id)
+    if not isinstance(original_content, str) or not original_content.strip():
+        return None
+    cur = conn.execute(
+        "SELECT * FROM notes WHERE user_id = ? AND original_content = ? ORDER BY id ASC LIMIT 1",
+        (uid, original_content),
+    )
+    return cur.fetchone()
+
+
+def search_notes_filtered(
+    conn: sqlite3.Connection,
+    user_id: str,
+    query: str,
+    *,
+    limit: int = 10,
+    tag: str | None = None,
+    note_type: str | None = None,
+    since_iso: str | None = None,
+    until_iso: str | None = None,
+) -> list[sqlite3.Row]:
+    """LIKE search over title/summary/original/extracted/tags plus filters.
+
+    Optional ANDs: ``tag`` (exact ``json_each`` match; blank tag ignored),
+    ``note_type`` (must be in ``VALID_NOTE_TYPES`` else ``ValueError``),
+    ``since_iso`` (``created_at >= ?``) and ``until_iso``
+    (``created_at < ?``, half-open so consecutive windows do not overlap).
+    Empty query returns []. ``limit`` is clamped to 1..100.
+    """
+    uid = _require_user(user_id)
+    if not isinstance(query, str) or not query.strip():
+        return []
+    if note_type is not None and note_type not in VALID_NOTE_TYPES:
+        raise ValueError(f"invalid note_type: {note_type!r}")
+    norm_tag: str | None = None
+    if tag is not None and isinstance(tag, str):
+        norm_tag = normalize_tag(tag) or None
+    limit = max(1, min(int(limit), 100))
+    pattern = f"%{_escape_like(query.strip())}%"
+    sql = (
+        "SELECT * FROM notes WHERE user_id = ?"
+        " AND (title LIKE ? ESCAPE '\\' COLLATE NOCASE"
+        " OR summary LIKE ? ESCAPE '\\' COLLATE NOCASE"
+        " OR original_content LIKE ? ESCAPE '\\' COLLATE NOCASE"
+        " OR extracted_text LIKE ? ESCAPE '\\' COLLATE NOCASE"
+        " OR tags LIKE ? ESCAPE '\\' COLLATE NOCASE)"
+    )
+    params: list[object] = [uid, pattern, pattern, pattern, pattern, pattern]
+    if norm_tag is not None:
+        sql += " AND EXISTS (SELECT 1 FROM json_each(notes.tags) WHERE value = ?)"
+        params.append(norm_tag)
+    if note_type is not None:
+        sql += " AND note_type = ?"
+        params.append(note_type)
+    if since_iso is not None:
+        sql += " AND created_at >= ?"
+        params.append(since_iso)
+    if until_iso is not None:
+        sql += " AND created_at < ?"
+        params.append(until_iso)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
+    cur = conn.execute(sql, tuple(params))
     return list(cur.fetchall())
 
 

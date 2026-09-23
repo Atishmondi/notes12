@@ -111,8 +111,10 @@ def build_digest(
             }
         )
 
-    questions: list[str] = [
-        str(n.get("title") or "") for n in notes if n.get("note_type") == "question"
+    questions: list[dict] = [
+        {"id": int(n.get("id")), "title": str(n.get("title") or "")}
+        for n in notes
+        if n.get("note_type") == "question"
     ][:MAX_QUESTIONS]
 
     if note_count == 0:
@@ -132,7 +134,7 @@ def build_digest(
             lines.append(f"🏷️ #{g['tag']} — {g['count']} notes")
             for item in g["notes"]:
                 title = item["title"] or "(untitled)"
-                lines.append(f"• {title}")
+                lines.append(f"• {title} (#{item['id']})")
             overflow = int(g["count"]) - len(g["notes"])
             if overflow > 0:
                 lines.append(f"• +{overflow} more")
@@ -143,7 +145,8 @@ def build_digest(
         if questions:
             lines.append("📌 QUESTIONS TO REVISIT")
             for q in questions:
-                lines.append(f"• {q or '(untitled)'}")
+                q_title = q["title"] or "(untitled)"
+                lines.append(f"• {q_title} (#{q['id']})")
             lines.append("")
         lines.append(f"{note_count} notes · {total_topics} topics")
         text = "\n".join(lines).rstrip("\n")

@@ -19,7 +19,14 @@ from discord.ext import commands
 
 from note124 import capture, digest, errors, scheduler, search, startup, store
 from note124.config import default_db_path, resolve_discord_token
-from note124.models import MAX_IMAGE_BYTES, MAX_SEARCH_QUERY_CHARS, MAX_TEXT_CHARS, note_to_dict
+from note124.models import (
+    MAX_IMAGE_BYTES,
+    MAX_SEARCH_QUERY_CHARS,
+    MAX_TEXT_CHARS,
+    VALID_NOTE_TYPES,
+    normalize_tags,
+    note_to_dict,
+)
 
 logger = logging.getLogger(__name__)
 USAGE_MESSAGE = (
@@ -59,42 +66,206 @@ def clamp_limit(n: Any, default: int = 5, minimum: int = 1, maximum: int = 10) -
         return default
 
 
-def _row_get(row: Any, key: str, default: Any = "") -> Any:
-    if row is None:
-        return default
-    if isinstance(row, dict):
-        return row.get(key, default)
-    try:
-        return row[key]
-    except (KeyError, IndexError, TypeError):
-        return getattr(row, key, default)
+VALID_WHEN_VALUES = ("anytime", "today", "this_week", "this_month")
 
 
-def format_note_embed_data(note: Any) -> dict:
-    """Plain embed data (title/description/fields) for a note row/mapping. No discord objects."""
+def validate_note_type_filter(note_type: str | None) -> str | None:
+    """Pure validation for `/note search -- type`. Returns error string or None."""
+    if note_type is None:
+        return None
+    if not isinstance(note_type, str):
+        valid = ", ".join(sorted(VALID_NOTE_TYPES))
+        return f"Invalid type '{note_type}'. Valid types: {valid}."
+    stripped = note_type.strip()
+    if not stripped:
+        return None
+    if stripped.lower() not in VALID_NOTE_TYPES:
+        valid = ", ".join(sorted(VALID_NOTE_TYPES))
+        return f"Invalid type '{note_type}'. Valid types: {valid}."
+    return None
+
+
+def normalize_note_type_filter(note_type: str | None) -> str | None:
+    """Normalize a validated type filter to lowercase, or None for no filter."""
+    if note_type is None:
+        return None
+    if not isinstance(note_type, str):
+        return None
+    stripped = note_type.strip()
+    if not stripped:
+        return None
+    return stripped.lower()
+
+
+def validate_when_filter(when: str | None) -> str | None:
+    """Pure validation for `/note search -- when`. Returns error string or None."""
+    if when is None:
+        return None
+    if not isinstance(when, str):
+        return f"Invalid when '{when}'. Valid values: anytime, today, this_week, this_month."
+    key = when.strip().lower()
+    if key in ("", "anytime"):
+        return None
+    if key not in ("today", "this_week", "this_month"):
+        return f"Invalid when '{when}'. Valid values: anytime, today, this_week, this_month."
+    return None
+
+
+def resolve_when_range(when: str | None) -> tuple[str | None, str | None]:
+    """Resolve a `when` preset to (since_iso, until_iso). Raises ValueError on garbage."""
+    return search.date_range_for_preset(when, now_iso=None)
+
+
+def format_tags_list(counts: list[tuple[str, int]]) -> str:
+    """Pure render for `/note tags`."""
+    if not counts:
+        return "No tags yet."
+    lines = ["Your tags:"]
+    for tag, count in counts:
+        try:
+            n = int(count)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            n = 0
+        lines.append(f"#{tag} — {n} notes")
+    return "\n".join(lines)
+
+
+def format_tag_notes(tag: str, notes: list[dict]) -> str:
+    """Pure render for `/note tag`. Header + `#id title (date)` lines."""
+    clean = (tag or "").strip()
+    if clean.startswith("#"):
+        clean = clean[1:].strip()
+    if not notes:
+        return f"No notes tagged #{clean}."
+    lines = [f"Notes tagged #{clean}:"]
+    for r in notes:
+        if not isinstance(r, dict):
+            continue
+        nid = r.get("id", "?")
+        title_raw = r.get("title")
+        if isinstance(title_raw, str):
+            title = title_raw.strip() or "Untitled"
+        elif title_raw is None or title_raw == "":
+            title = "Untitled"
+        else:
+            title = str(title_raw).strip() or "Untitled"
+        created = r.get("created_at")
+        date = str(created)[:10] if isinstance(created, str) and created.strip() else "unknown"
+        if not date.strip():
+            date = "unknown"
+        lines.append(f"#{nid} {title} ({date})")
+    return "\n".join(lines)
+
+
+def parse_retag_input(tags: str | None) -> list[str]:
+    """Split on commas AND whitespace, then normalize. Pure helper for `/note retag`."""
+    if not isinstance(tags, str):
+        return []
+    parts = re.split(r"[,\s]+", tags.strip())
+    cleaned = [p for p in parts if p and p.strip()]
+    return normalize_tags(cleaned)
+
+
+def format_note_view(note: dict) -> str:
+    """Clearly sectioned plain-text render for `/note view`. No discord imports."""
     import json
 
-    tags = _row_get(note, "tags", [])
-    if isinstance(tags, str):
+    if not isinstance(note, dict):
+        note = {}
+    raw_id = note.get("id", "?")
+    try:
+        nid = str(int(raw_id))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        nid = str(raw_id) if raw_id not in (None, "") else "?"
+    title_raw = note.get("title")
+    if isinstance(title_raw, str):
+        title = title_raw.strip() or "Untitled"
+    elif title_raw is None or title_raw == "":
+        title = "Untitled"
+    else:
+        title = str(title_raw).strip() or "Untitled"
+    type_raw = note.get("note_type")
+    if isinstance(type_raw, str) and type_raw.strip():
+        note_type = type_raw.strip()
+    elif type_raw is None or type_raw == "":
+        note_type = "note"
+    else:
+        note_type = str(type_raw).strip() or "note"
+    created_raw = note.get("created_at")
+    if isinstance(created_raw, str) and created_raw.strip():
+        date = created_raw.strip()[:10] or "unknown"
+    else:
+        date = "unknown"
+    tags_raw = note.get("tags", [])
+    tags_list: list[str] = []
+    if isinstance(tags_raw, str):
         try:
-            tags = json.loads(tags) if tags else []
+            parsed = json.loads(tags_raw) if tags_raw.strip() else []
+            if isinstance(parsed, list):
+                tags_list = [str(t).strip() for t in parsed if str(t).strip()]
+            elif parsed:
+                single = str(parsed).strip()
+                tags_list = [single] if single else []
         except (ValueError, TypeError):
-            tags = [tags]
-    tags = [str(t) for t in tags if str(t).strip()] if isinstance(tags, list) else []
-    created = str(_row_get(note, "created_at", "") or "")
-    fields = [
-        {"name": "ID", "value": str(_row_get(note, "id", ""))},
-        {"name": "Type", "value": str(_row_get(note, "note_type", "") or "note")},
+            single = tags_raw.strip()
+            tags_list = [single] if single and "," not in single else []
+    elif isinstance(tags_raw, (list, tuple)):
+        tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
+    summary_raw = note.get("summary")
+    if isinstance(summary_raw, str) and summary_raw.strip():
+        summary_text = summary_raw.strip()
+    elif summary_raw is None or summary_raw == "":
+        summary_text = "_(none)_"
+    else:
+        try:
+            s = str(summary_raw).strip()
+            summary_text = s if s else "_(none)_"
+        except Exception:  # noqa: BLE001 - never crash on legacy rows
+            summary_text = "_(none)_"
+    orig_raw = note.get("original_content")
+    if isinstance(orig_raw, str):
+        orig_text = orig_raw if orig_raw.strip() else "_(empty)_"
+    elif orig_raw is None or orig_raw == "":
+        orig_text = "_(empty)_"
+    else:
+        try:
+            s = str(orig_raw)
+            orig_text = s if s.strip() else "_(empty)_"
+        except Exception:  # noqa: BLE001 - never crash on legacy rows
+            orig_text = "_(empty)_"
+    lines = [
+        f"**{title}** _(#{nid})_",
+        f"Type: {note_type} · Saved: {date}",
     ]
-    if tags:
-        fields.append({"name": "Tags", "value": ", ".join(tags)})
-    if created:
-        fields.append({"name": "Created", "value": created[:10]})
-    return {
-        "title": str(_row_get(note, "title", "") or "Untitled")[:256],
-        "description": str(_row_get(note, "summary", "") or "")[:2000],
-        "fields": fields,
-    }
+    if tags_list:
+        lines.append(f"Tags: {', '.join(tags_list)}")
+    lines.append("")
+    lines.append(f"Summary (AI-generated): {summary_text}")
+    lines.append("")
+    lines.append(f"Original: {orig_text}")
+    extracted_raw = note.get("extracted_text")
+    if isinstance(extracted_raw, str) and extracted_raw.strip():
+        lines.append("")
+        lines.append("Transcribed text (AI-generated, not original):")
+        lines.append(extracted_raw.strip())
+    return "\n".join(lines)
+
+
+def delete_image_file(images_dir: str | Path | None, image_reference: str | None) -> bool:
+    """Best-effort delete of a stored image file. Never raises. True if removed."""
+    if images_dir is None:
+        return False
+    try:
+        resolved = resolve_image_path(images_dir, image_reference)
+    except Exception:  # noqa: BLE001 - cleanup never breaks replies
+        return False
+    if resolved is None:
+        return False
+    try:
+        resolved.unlink(missing_ok=True)
+        return True
+    except Exception:  # noqa: BLE001 - cleanup never breaks replies
+        return False
 
 
 def strip_mention_content(content: str, bot_user: Any = None) -> str:
@@ -239,11 +410,30 @@ def _default_search_embed(text: str) -> list[float]:
     return embed_text(text)
 
 
-def _search_blocking(db_path: str, user_id: str, query: str, embed_fn: Any) -> list:
+def _search_blocking(
+    db_path: str,
+    user_id: str,
+    query: str,
+    embed_fn: Any,
+    *,
+    limit: int = 5,
+    tag: str | None = None,
+    note_type: str | None = None,
+    since_iso: str | None = None,
+    until_iso: str | None = None,
+) -> list:
     """Search notes; best-effort backfills up to 3 missing embeddings as a side effect only."""
     with _db(db_path) as conn:
         results = search.search_notes(
-            conn, user_id, query, limit=5, embed_fn=embed_fn or _default_search_embed
+            conn,
+            user_id,
+            query,
+            limit=limit,
+            embed_fn=embed_fn or _default_search_embed,
+            tag=tag,
+            note_type=note_type,
+            since_iso=since_iso,
+            until_iso=until_iso,
         )
         # Search-triggered backfill runs only as a side effect: never breaks search.
         try:
@@ -253,6 +443,55 @@ def _search_blocking(db_path: str, user_id: str, query: str, embed_fn: Any) -> l
         except Exception:  # noqa: BLE001, S110 - backfill never breaks search
             pass
         return results
+
+
+def _tags_blocking(db_path: str, user_id: str, limit: int = 20) -> list[tuple[str, int]]:
+    with _db(db_path) as conn:
+        return list(store.tag_counts(conn, user_id, limit))
+
+
+def _tag_notes_blocking(db_path: str, user_id: str, tag: str, limit: int = 10) -> list[dict]:
+    with _db(db_path) as conn:
+        return [note_to_dict(r) for r in store.notes_with_tag(conn, user_id, tag, limit)]
+
+
+def _retag_blocking(db_path: str, user_id: str, note_id: int, normalized_tags: list[str]) -> str:
+    with _db(db_path) as conn:
+        row = store.get_note(conn, note_id, user_id)
+        if row is None:
+            return f"No note #{note_id}."
+        ok = store.update_note_tags(conn, note_id, user_id, list(normalized_tags))
+        if ok:
+            return f"Retagged #{note_id}: " + " ".join(f"#{t}" for t in normalized_tags)
+        return READ_ERROR_MESSAGE
+
+
+def _delete_note_blocking(
+    db_path: str,
+    user_id: str,
+    note_id: int,
+    images_dir: str | Path | None = None,
+) -> bool:
+    with _db(db_path) as conn:
+        ref: Any = None
+        try:
+            row = store.get_note(conn, note_id, user_id)
+            if row is not None:
+                try:
+                    ref = row["image_reference"]
+                except (KeyError, IndexError, TypeError):
+                    ref = getattr(row, "image_reference", None)
+                if isinstance(row, dict):
+                    ref = row.get("image_reference")
+        except Exception:  # noqa: BLE001 - ref lookup never breaks delete
+            ref = None
+        ok = bool(store.delete_note(conn, note_id, user_id))
+        if ok and images_dir is not None and ref:
+            try:
+                delete_image_file(images_dir, ref)
+            except Exception:  # noqa: BLE001, S110 - cleanup never breaks reply
+                pass
+        return ok
 
 
 def _digest_text_blocking(db_path: str, user_id: str) -> str:
@@ -432,7 +671,14 @@ def create_bot(
                 await interaction.followup.send(chunk, ephemeral=True)
 
     @note_group.command(name="search", description="Search your notes")
-    async def note_search(interaction: discord.Interaction, query: str) -> None:
+    async def note_search(
+        interaction: discord.Interaction,
+        query: str,
+        limit: int = 5,
+        tag: str | None = None,
+        type: str | None = None,
+        when: str | None = None,
+    ) -> None:
         q = (query or "").strip()
         if not q:
             await interaction.response.send_message(SEARCH_USAGE_MESSAGE, ephemeral=True)
@@ -443,10 +689,57 @@ def create_bot(
                 ephemeral=True,
             )
             return
+        if (err := validate_note_type_filter(type)) is not None:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        if (err := validate_when_filter(when)) is not None:
+            await interaction.response.send_message(err, ephemeral=True)
+            return
+        n = clamp_limit(limit)
+        note_type_norm = normalize_note_type_filter(type)
+        tag_arg = tag.strip() if isinstance(tag, str) and tag.strip() else None
+        try:
+            since_iso, until_iso = resolve_when_range(when)
+        except ValueError:
+            await interaction.response.send_message(
+                f"Invalid when '{when}'. Valid values: anytime, today, this_week, this_month.",
+                ephemeral=True,
+            )
+            return
         await _answer(
             interaction,
-            lambda uid: _search_blocking(str(db_path), uid, q, embed_fn),
+            lambda uid: _search_blocking(
+                str(db_path),
+                uid,
+                q,
+                embed_fn,
+                limit=n,
+                tag=tag_arg,
+                note_type=note_type_norm,
+                since_iso=since_iso,
+                until_iso=until_iso,
+            ),
             lambda rows: search.format_search_answer(rows, q),
+        )
+
+    @note_group.command(name="tags", description="Show your top tags")
+    async def note_tags(interaction: discord.Interaction) -> None:
+        await _answer(
+            interaction,
+            lambda uid: _tags_blocking(str(db_path), uid, 20),
+            format_tags_list,
+        )
+
+    @note_group.command(name="tag", description="Show notes with a tag")
+    async def note_tag(interaction: discord.Interaction, tag: str) -> None:
+        t = (tag or "").strip()
+        if not t:
+            await interaction.response.send_message("Usage: /note tag <tag>", ephemeral=True)
+            return
+        await _answer(
+            interaction,
+            lambda uid: _tag_notes_blocking(str(db_path), uid, t, 10),
+            lambda rows: format_tag_notes(t, rows),
         )
 
     @note_group.command(name="recent", description="Show your recent notes")
@@ -474,10 +767,7 @@ def create_bot(
         def _render(note: dict | None) -> str:
             if note is None:
                 return f"No note #{note_id}."
-            data = format_note_embed_data(note)
-            return f"#{note.get('id', note_id)} {data['title']}\n{data['description']}" + "".join(
-                f"\n{f['name']}: {f['value']}" for f in data["fields"]
-            )
+            return format_note_view(note)
 
         await interaction.response.defer(ephemeral=True)
         if db_path is None:
@@ -523,8 +813,20 @@ def create_bot(
     async def note_delete(interaction: discord.Interaction, note_id: int) -> None:
         await _answer(
             interaction,
-            lambda uid: _db_call(str(db_path), "delete_note", note_id, uid),
+            lambda uid: _delete_note_blocking(str(db_path), uid, note_id, images_dir),
             lambda ok: f"Deleted note #{note_id}." if ok else f"No note #{note_id}.",
+        )
+
+    @note_group.command(name="retag", description="Replace a note's tags")
+    async def note_retag(interaction: discord.Interaction, note_id: int, tags: str) -> None:
+        parsed = parse_retag_input(tags)
+        if not parsed:
+            await interaction.response.send_message("Provide at least one tag.", ephemeral=True)
+            return
+        await _answer(
+            interaction,
+            lambda uid: _retag_blocking(str(db_path), uid, note_id, parsed),
+            lambda text: text,
         )
 
     @note_group.command(name="digest", description="Show this week's digest")

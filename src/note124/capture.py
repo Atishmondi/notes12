@@ -10,6 +10,9 @@ Graceful degradation: AI or embedding failures still save the note with the
 original content preserved (LIKE-searchable). Only DB errors propagate --
 success is never reported without a real row id. No Discord imports here.
 
+Duplicate handling is conservative: exact ``original_content`` matches only
+warn via ``result["duplicate_of"]`` -- never block, merge, or delete.
+
 Filesystem image persistence (``images_dir`` contract for ``capture_image``):
 - ``images_dir=None`` (default) preserves legacy behavior exactly: the note's
   ``image_reference`` stays the ``"mime;Nbytes"`` string and no file is
@@ -46,6 +49,7 @@ from note124.models import (
     note_to_dict,
 )
 from note124.store import (
+    find_exact_duplicate,
     get_user_tags,
     list_notes_missing_embeddings,
     save_note,
@@ -166,6 +170,14 @@ def capture_text(
         embed_ok = False
 
     # DB errors propagate: never report success without a real row id.
+    # Conservative duplicate check (warn-only): failures never break capture.
+    duplicate_of: int | None = None
+    try:
+        dup = find_exact_duplicate(conn, user_id, text)
+        if dup is not None:
+            duplicate_of = int(dup["id"])
+    except Exception:  # noqa: BLE001
+        duplicate_of = None
     note_id = save_note(
         conn,
         user_id=user_id,
@@ -185,6 +197,7 @@ def capture_text(
         "note_type": ai.note_type,
         "ai_ok": ai_ok,
         "embed_ok": embed_ok,
+        "duplicate_of": duplicate_of,
     }
 
 
@@ -257,6 +270,17 @@ def capture_image(
         embed_ok = False
 
     # DB errors propagate: never report success without a real row id.
+    # Conservative duplicate check (warn-only): only real user-text hints are
+    # checked -- "[image: mime]" placeholders would false-positive every
+    # hint-less image. Failures never break capture.
+    duplicate_of: int | None = None
+    if hint.strip():
+        try:
+            dup = find_exact_duplicate(conn, user_id, original_content)
+            if dup is not None:
+                duplicate_of = int(dup["id"])
+        except Exception:  # noqa: BLE001
+            duplicate_of = None
     note_id = save_note(
         conn,
         user_id=user_id,
@@ -301,6 +325,7 @@ def capture_image(
         "embed_ok": embed_ok,
         "extracted_text": ai.extracted_text or "",
         "image_ok": image_ok,
+        "duplicate_of": duplicate_of,
     }
 
 
@@ -360,4 +385,7 @@ def format_confirmation(result: dict) -> str:
     lines += ["", f"`/note view {result.get('note_id')}`"]
     if not result.get("ai_ok", True):
         lines.append(AI_UNAVAILABLE_NOTE)
+    dup = result.get("duplicate_of")
+    if isinstance(dup, int) and not isinstance(dup, bool) and dup > 0:
+        lines.append(f"Possible duplicate of #{dup} — delete one if it was accidental.")
     return "\n".join(lines)

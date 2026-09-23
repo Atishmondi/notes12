@@ -10,11 +10,12 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from note124 import store
 from note124.embeddings import cosine_similarity
-from note124.models import note_to_dict
+from note124.models import VALID_NOTE_TYPES, normalize_tag, note_to_dict
 
 VECTOR_SCORE_THRESHOLD = 0.15
 
@@ -38,6 +39,104 @@ def _is_valid_vector(value: object) -> bool:
     return True
 
 
+def _normalize_filter_tag(tag: object) -> str | None:
+    if not isinstance(tag, str):
+        return None
+    return normalize_tag(tag) or None
+
+
+def _passes_filters(
+    note: dict,
+    *,
+    norm_tag: str | None,
+    note_type: str | None,
+    since_iso: str | None,
+    until_iso: str | None,
+) -> bool:
+    if norm_tag is not None:
+        tags = note.get("tags")
+        if not isinstance(tags, list) or norm_tag not in tags:
+            return False
+    if note_type is not None and note.get("note_type") != note_type:
+        return False
+    created = note.get("created_at")
+    if not isinstance(created, str):
+        created = ""
+    if since_iso is not None and created < since_iso:
+        return False
+    return not (until_iso is not None and created >= until_iso)
+
+
+def _parse_now_iso(now_iso: str | datetime | None) -> datetime:
+    if now_iso is None:
+        return datetime.now(UTC)
+    if isinstance(now_iso, datetime):
+        if now_iso.tzinfo is None:
+            return now_iso.replace(tzinfo=UTC)
+        return now_iso.astimezone(UTC)
+    if not isinstance(now_iso, str) or not now_iso.strip():
+        raise ValueError(f"invalid now_iso: {now_iso!r}")
+    text = now_iso.strip()
+    if text[-1:] in ("Z", "z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        raise ValueError(f"invalid now_iso: {now_iso!r}") from None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _format_utc_z(value: datetime) -> str:
+    return value.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def date_range_for_preset(
+    preset: str | None, now_iso: str | None = None
+) -> tuple[str | None, str | None]:
+    """Map a date preset to a half-open ``(since_iso, until_iso)`` UTC window.
+
+    - ``None`` / ``""`` / ``"anytime"`` → ``(None, None)`` (no date filter).
+    - ``"today"`` → UTC midnight of ``now`` through +1 day.
+    - ``"this_week"`` → Monday 00:00Z of ``now``'s week through +7 days.
+    - ``"this_month"`` → 1st of month 00:00Z through 1st of next month.
+    - Anything else raises ``ValueError``.
+
+    ``now_iso`` accepts ``Z`` / ``+00:00`` / naive-as-UTC ISO-8601 strings;
+    ``None`` means current UTC time. Returned bounds are ``YYYY-MM-DDTHH:MM:SSZ``
+    strings for direct use as ``search_notes`` ``since_iso``/``until_iso``
+    (half-open: ``>= since``, ``< until``).
+
+    All windows are pure UTC. User-timezone presets (e.g. "today" in the
+    caller's locale) are future work.
+    """
+    if preset is None:
+        return (None, None)
+    if not isinstance(preset, str):
+        raise ValueError(f"invalid preset: {preset!r}")  # noqa: TRY004 - spec: garbage → ValueError
+    key = preset.strip().lower()
+    if key in ("", "anytime"):
+        return (None, None)
+    if key not in ("today", "this_week", "this_month"):
+        raise ValueError(f"invalid preset: {preset!r}")
+    now = _parse_now_iso(now_iso)
+    if key == "today":
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        end = start + timedelta(days=1)
+    elif key == "this_week":
+        midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = midnight - timedelta(days=midnight.weekday())
+        end = start + timedelta(days=7)
+    else:  # this_month
+        start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        if start.month == 12:
+            end = start.replace(year=start.year + 1, month=1)
+        else:
+            end = start.replace(month=start.month + 1)
+    return (_format_utc_z(start), _format_utc_z(end))
+
+
 def search_notes(
     conn: sqlite3.Connection,
     user_id: str,
@@ -45,17 +144,41 @@ def search_notes(
     *,
     limit: int = 5,
     embed_fn: Callable[[str], list[float]] | None = None,
+    tag: str | None = None,
+    note_type: str | None = None,
+    since_iso: str | None = None,
+    until_iso: str | None = None,
 ) -> list[dict]:
-    """User-scoped semantic search with LIKE fallback.
+    """User-scoped semantic search with LIKE fallback plus optional filters.
+
+    Ranking (§23): ``score = cosine_similarity(query_vec, note_vec)``; a note
+    is a vector candidate iff ``score > 0.15`` (``VECTOR_SCORE_THRESHOLD``),
+    sorted descending, top ``limit * 3`` hydrated via scoped
+    ``store.get_note``. No title/tag boosts are applied: the offline baseline
+    in ``tests/test_search_eval.py`` shows all 7 queries already rank top-1,
+    so the allowed ``+0.10`` title-substring / ``+0.05`` exact-tag bonuses
+    were NOT added (adding them would change nothing on the baseline and
+    would risk reordering without evidence).
+
+    Filters (ANDed):
+
+    - ``tag``: hydrated vector hits must contain the normalized tag
+      (``models.normalize_tag``; blank tag ignored). The LIKE path applies
+      the same filter in SQL via ``store.search_notes_filtered`` (exact
+      ``json_each`` match, no substring).
+    - ``note_type``: equality; invalid values raise ``ValueError`` (same as
+      ``store.search_notes_filtered``).
+    - ``since_iso``/``until_iso``: string compare on ``created_at``
+      (``>= since``, ``< until``; half-open so consecutive windows never
+      overlap).
 
     - Empty/blank query returns ``[]`` without touching the DB or ``embed_fn``.
     - When ``embed_fn`` is provided, the query is embedded and cosine-ranked
-      against ``store.get_all_embeddings(conn, user_id)``. The top
-      ``limit * 3`` candidates scoring above 0.15 are hydrated via
-      ``store.get_note`` (ranked order preserved).
-    - LIKE results from ``store.search_notes_like`` are merged in afterwards
-      (deduplicated by note id, vector hits first) and the merged list is
-      capped at ``limit``.
+      against ``store.get_all_embeddings(conn, user_id)`` as above, then
+      filters are applied in Python to the hydrated dicts.
+    - LIKE results from ``store.search_notes_filtered`` (same filter args)
+      are merged in afterwards (deduplicated by note id, vector hits first)
+      and the merged list is capped at ``limit``.
     - When ``embed_fn`` is ``None``, raises, or returns an unusable vector,
       this falls back to LIKE-only. Embedding failures never raise.
     - Hard DB errors (``sqlite3.Error`` and friends raised by ``store``)
@@ -66,15 +189,18 @@ def search_notes(
     """
     if not isinstance(query, str) or not query.strip():
         return []
+    if note_type is not None and note_type not in VALID_NOTE_TYPES:
+        raise ValueError(f"invalid note_type: {note_type!r}")
     capped = _coerce_limit(limit)
     q = query.strip()
+    norm_tag = _normalize_filter_tag(tag)
 
     vector_hits: list[dict] = []
     if embed_fn is not None and callable(embed_fn):
         query_vector: Any = None
         try:
             query_vector = embed_fn(q)
-        except Exception:
+        except Exception:  # noqa: BLE001 - embedding failures fall back to LIKE
             query_vector = None
         if _is_valid_vector(query_vector):
             # DB errors below propagate (hard errors); embedding scoring
@@ -84,7 +210,7 @@ def search_notes(
             for note_id, vec in pairs:
                 try:
                     score = cosine_similarity(query_vector, vec)
-                except Exception:
+                except Exception:  # noqa: BLE001 - scoring never raises, fallback 0.0
                     score = 0.0
                 if score > VECTOR_SCORE_THRESHOLD:
                     try:
@@ -101,9 +227,27 @@ def search_notes(
                 row = store.get_note(conn, nid, user_id)
                 if row is None:
                     continue
-                vector_hits.append(note_to_dict(row))
+                note = note_to_dict(row)
+                if not _passes_filters(
+                    note,
+                    norm_tag=norm_tag,
+                    note_type=note_type,
+                    since_iso=since_iso,
+                    until_iso=until_iso,
+                ):
+                    continue
+                vector_hits.append(note)
 
-    like_rows = store.search_notes_like(conn, user_id, q, limit=capped)
+    like_rows = store.search_notes_filtered(
+        conn,
+        user_id,
+        q,
+        limit=capped,
+        tag=tag,
+        note_type=note_type,
+        since_iso=since_iso,
+        until_iso=until_iso,
+    )
     like_dicts = [note_to_dict(row) for row in like_rows]
     if not vector_hits:
         return like_dicts[:capped]
@@ -111,13 +255,13 @@ def search_notes(
     for item in vector_hits:
         try:
             seen.add(item.get("id"))
-        except Exception:
+        except Exception:  # noqa: BLE001, S112 - skip malformed hits
             continue
     merged = list(vector_hits)
     for item in like_dicts:
         try:
             item_id = item.get("id")
-        except Exception:
+        except Exception:  # noqa: BLE001, S112 - skip malformed hits
             continue
         if item_id not in seen:
             merged.append(item)
@@ -182,7 +326,7 @@ def format_search_answer(notes: list[dict], query: str) -> str:
     for note in notes:
         try:
             s = note.get("summary") if isinstance(note, dict) else ""
-        except Exception:
+        except Exception:  # noqa: BLE001, S112 - skip malformed notes
             continue
         if isinstance(s, str) and s.strip():
             cleaned = " ".join(s.strip().split())
@@ -207,7 +351,7 @@ def format_search_answer(notes: list[dict], query: str) -> str:
         for note in notes:
             try:
                 t = note.get("title") if isinstance(note, dict) else ""
-            except Exception:
+            except Exception:  # noqa: BLE001, S112 - skip malformed notes
                 continue
             if isinstance(t, str) and t.strip():
                 titles.append(" ".join(t.strip().split()))

@@ -5,7 +5,7 @@ import pytest
 from note124 import store
 from note124.embeddings import cosine_similarity
 from note124.models import note_to_dict
-from note124.search import format_search_answer, search_notes
+from note124.search import date_range_for_preset, format_search_answer, search_notes
 
 
 @pytest.fixture()
@@ -194,3 +194,295 @@ def test_format_search_answer_missing_created_at_unknown():
 def test_format_search_answer_zero_case():
     text = format_search_answer([], "xyzzy")
     assert text == "I couldn't find anything about 'xyzzy' in your saved notes."
+
+
+# --- search_notes filters ---
+
+
+def test_search_limit_clamped(conn):
+    for i in range(5):
+        _save(conn, "alice", f"clampberry item {i}", title=f"C{i}")
+    assert len(search_notes(conn, "alice", "clampberry", limit=0)) == 1
+    assert len(search_notes(conn, "alice", "clampberry", limit=-3)) == 1
+    assert len(search_notes(conn, "alice", "clampberry", limit=200)) == 5
+    assert len(search_notes(conn, "alice", "clampberry", limit="bad")) == 5
+
+
+def test_tag_filter_exact_no_substring(conn):
+    _save(conn, "alice", "blueberry pie content", title="Recipe", tags=["recipe"])
+    _save(conn, "alice", "blueberry pie content", title="Recipes", tags=["recipes"])
+    assert [h["title"] for h in search_notes(conn, "alice", "blueberry", tag="recipe")] == [
+        "Recipe"
+    ]
+    assert [h["title"] for h in search_notes(conn, "alice", "blueberry", tag="recipes")] == [
+        "Recipes"
+    ]
+    # blank tag ignored → both
+    assert len(search_notes(conn, "alice", "blueberry", tag="   ")) == 2
+    # normalization: surrounding case/space still matches exact tag
+    assert [h["title"] for h in search_notes(conn, "alice", "blueberry", tag=" Recipe ")] == [
+        "Recipe"
+    ]
+
+
+def test_tag_filter_vector_path(conn):
+    _save(
+        conn,
+        "alice",
+        "unrelated alpha",
+        title="VRecipe",
+        tags=["recipe"],
+        embedding=[1.0, 0.0],
+    )
+    _save(
+        conn,
+        "alice",
+        "unrelated beta",
+        title="VOther",
+        tags=["other"],
+        embedding=[1.0, 0.0],
+    )
+    hits = search_notes(
+        conn, "alice", "qzxwvector-nomatch", tag="recipe", embed_fn=lambda _q: [1.0, 0.0]
+    )
+    assert [h["title"] for h in hits] == ["VRecipe"]
+
+
+def test_type_filter_and_invalid(conn):
+    _save(conn, "alice", "blueberry idea content", title="Idea", note_type="idea")
+    _save(conn, "alice", "blueberry plain content", title="Plain", note_type="note")
+    assert [h["title"] for h in search_notes(conn, "alice", "blueberry", note_type="idea")] == [
+        "Idea"
+    ]
+    assert len(search_notes(conn, "alice", "blueberry", note_type="note")) == 1
+    with pytest.raises(ValueError):
+        search_notes(conn, "alice", "blueberry", note_type="bogus")
+
+
+def test_type_filter_vector_path(conn):
+    _save(
+        conn,
+        "alice",
+        "unrelated gamma",
+        title="TIdea",
+        note_type="idea",
+        embedding=[1.0, 0.0],
+    )
+    _save(
+        conn,
+        "alice",
+        "unrelated delta",
+        title="TNote",
+        note_type="note",
+        embedding=[1.0, 0.0],
+    )
+    hits = search_notes(
+        conn, "alice", "qzxwvector-nomatch", note_type="idea", embed_fn=lambda _q: [1.0, 0.0]
+    )
+    assert [h["title"] for h in hits] == ["TIdea"]
+    with pytest.raises(ValueError):
+        search_notes(
+            conn, "alice", "qzxwvector-nomatch", note_type="bogus", embed_fn=lambda _q: [1.0, 0.0]
+        )
+
+
+def test_since_until_half_open(conn):
+    _save(conn, "alice", "blueberry jan", title="Jan", created_at="2024-01-15T10:00:00Z")
+    _save(conn, "alice", "blueberry feb", title="Feb", created_at="2024-02-15T10:00:00Z")
+    _save(conn, "alice", "blueberry mar", title="Mar", created_at="2024-03-15T10:00:00Z")
+    # since inclusive (>=)
+    assert {
+        h["title"]
+        for h in search_notes(conn, "alice", "blueberry", since_iso="2024-02-15T10:00:00Z")
+    } == {"Feb", "Mar"}
+    # until exclusive (<)
+    assert {
+        h["title"]
+        for h in search_notes(conn, "alice", "blueberry", until_iso="2024-02-15T10:00:00Z")
+    } == {"Jan"}
+    # half-open window contains only Feb
+    assert [
+        h["title"]
+        for h in search_notes(
+            conn,
+            "alice",
+            "blueberry",
+            since_iso="2024-02-01T00:00:00Z",
+            until_iso="2024-03-01T00:00:00Z",
+        )
+    ] == ["Feb"]
+
+
+def test_since_until_vector_path(conn):
+    _save(
+        conn,
+        "alice",
+        "unrelated early",
+        title="Early",
+        embedding=[1.0, 0.0],
+        created_at="2024-01-15T10:00:00Z",
+    )
+    _save(
+        conn,
+        "alice",
+        "unrelated late",
+        title="Late",
+        embedding=[1.0, 0.0],
+        created_at="2024-03-15T10:00:00Z",
+    )
+    hits = search_notes(
+        conn,
+        "alice",
+        "qzxwvector-nomatch",
+        since_iso="2024-02-01T00:00:00Z",
+        until_iso="2024-04-01T00:00:00Z",
+        embed_fn=lambda _q: [1.0, 0.0],
+    )
+    assert [h["title"] for h in hits] == ["Late"]
+
+
+def test_combined_filters(conn):
+    _save(
+        conn,
+        "alice",
+        "blueberry combo",
+        title="Match",
+        tags=["recipe"],
+        note_type="idea",
+        created_at="2024-02-15T10:00:00Z",
+    )
+    _save(
+        conn,
+        "alice",
+        "blueberry combo",
+        title="WrongTag",
+        tags=["other"],
+        note_type="idea",
+        created_at="2024-02-15T10:00:00Z",
+    )
+    _save(
+        conn,
+        "alice",
+        "blueberry combo",
+        title="WrongType",
+        tags=["recipe"],
+        note_type="note",
+        created_at="2024-02-15T10:00:00Z",
+    )
+    _save(
+        conn,
+        "alice",
+        "blueberry combo",
+        title="WrongDate",
+        tags=["recipe"],
+        note_type="idea",
+        created_at="2024-05-15T10:00:00Z",
+    )
+    hits = search_notes(
+        conn,
+        "alice",
+        "blueberry",
+        tag="recipe",
+        note_type="idea",
+        since_iso="2024-02-01T00:00:00Z",
+        until_iso="2024-03-01T00:00:00Z",
+    )
+    assert [h["title"] for h in hits] == ["Match"]
+
+
+def test_filtered_like_fallback_when_embed_raises(conn):
+    _save(conn, "alice", "blueberry fallback", title="Keep", tags=["recipe"])
+    _save(conn, "alice", "blueberry fallback", title="Drop", tags=["other"])
+
+    def _boom(_q):
+        raise RuntimeError("embedding down")
+
+    hits = search_notes(conn, "alice", "blueberry", tag="recipe", embed_fn=_boom)
+    assert [h["title"] for h in hits] == ["Keep"]
+    with pytest.raises(ValueError):
+        search_notes(conn, "alice", "blueberry", note_type="bogus", embed_fn=_boom)
+
+
+def test_isolation_with_filters(conn):
+    _save(conn, "alice", "blueberry secret", title="A", tags=["recipe"])
+    _save(conn, "bob", "blueberry secret", title="B", tags=["recipe"])
+    assert [h["title"] for h in search_notes(conn, "alice", "blueberry", tag="recipe")] == ["A"]
+    assert [h["title"] for h in search_notes(conn, "bob", "blueberry", tag="recipe")] == ["B"]
+    _save(conn, "alice", "unrelated avec", title="AVec", tags=["recipe"], embedding=[1.0, 0.0])
+    _save(conn, "bob", "unrelated bvec", title="BVec", tags=["recipe"], embedding=[1.0, 0.0])
+
+    def _vec(_q):
+        return [1.0, 0.0]
+
+    assert [
+        h["title"]
+        for h in search_notes(conn, "alice", "qzxwvector-nomatch", tag="recipe", embed_fn=_vec)
+    ] == ["AVec"]
+    assert [
+        h["title"]
+        for h in search_notes(conn, "bob", "qzxwvector-nomatch", tag="recipe", embed_fn=_vec)
+    ] == ["BVec"]
+
+
+# --- date_range_for_preset ---
+
+
+def test_date_range_anytime():
+    assert date_range_for_preset(None) == (None, None)
+    assert date_range_for_preset("") == (None, None)
+    assert date_range_for_preset("anytime") == (None, None)
+
+
+def test_date_range_today():
+    assert date_range_for_preset("today", now_iso="2024-03-05T15:30:00Z") == (
+        "2024-03-05T00:00:00Z",
+        "2024-03-06T00:00:00Z",
+    )
+    # +00:00 and naive-as-UTC parse the same
+    assert date_range_for_preset("today", now_iso="2024-03-05T15:30:00+00:00") == (
+        "2024-03-05T00:00:00Z",
+        "2024-03-06T00:00:00Z",
+    )
+    assert date_range_for_preset("today", now_iso="2024-03-05T15:30:00") == (
+        "2024-03-05T00:00:00Z",
+        "2024-03-06T00:00:00Z",
+    )
+
+
+def test_date_range_this_week():
+    # 2024-03-05 is a Tuesday → Monday 2024-03-04 through +7d
+    assert date_range_for_preset("this_week", now_iso="2024-03-05T15:30:00Z") == (
+        "2024-03-04T00:00:00Z",
+        "2024-03-11T00:00:00Z",
+    )
+    # Monday midnight starts its own week
+    assert date_range_for_preset("this_week", now_iso="2024-03-04T00:00:00Z") == (
+        "2024-03-04T00:00:00Z",
+        "2024-03-11T00:00:00Z",
+    )
+    # Sunday still maps to the same Monday-start week
+    assert date_range_for_preset("this_week", now_iso="2024-03-10T23:59:59Z") == (
+        "2024-03-04T00:00:00Z",
+        "2024-03-11T00:00:00Z",
+    )
+
+
+def test_date_range_this_month():
+    assert date_range_for_preset("this_month", now_iso="2024-03-05T15:30:00Z") == (
+        "2024-03-01T00:00:00Z",
+        "2024-04-01T00:00:00Z",
+    )
+    # December rolls to January of the next year
+    assert date_range_for_preset("this_month", now_iso="2024-12-15T10:00:00Z") == (
+        "2024-12-01T00:00:00Z",
+        "2025-01-01T00:00:00Z",
+    )
+
+
+def test_date_range_garbage_raises():
+    with pytest.raises(ValueError):
+        date_range_for_preset("bogus")
+    with pytest.raises(ValueError):
+        date_range_for_preset("yesterday")
+    with pytest.raises(ValueError):
+        date_range_for_preset("daily")

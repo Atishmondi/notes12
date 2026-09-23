@@ -92,10 +92,13 @@ Confirmation is short: `✅ Saved` + title + tags + `/note view <id>`.
 
 | Command | Purpose |
 |---|---|
-| `/note search <query>` | Semantic search over your notes |
+| `/note search <query> [limit] [tag] [type] [when]` | Semantic search; `limit` 1–10 (default 5); `tag` filter; `type`: note/idea/reference/question/task/study; `when`: anytime/today/this_week/this_month (UTC) |
+| `/note tags` | Most-used tags with counts |
+| `/note tag <tag>` | Notes under a tag |
+| `/note retag <id> <tags>` | Replace a note's tags |
 | `/note recent [limit]` | Your newest notes (1–10) |
-| `/note view <id>` | Full note (original + summary + tags) |
-| `/note delete <id>` | Delete your note |
+| `/note view <id>` | Full note (Summary / Original / Transcribed text + image when present) |
+| `/note delete <id>` | Delete your note (stored image file removed best-effort) |
 | `/note digest` | This week's digest on demand |
 | `/note settings …` | Show/update digest day, time, timezone, enable/disable |
 
@@ -118,12 +121,22 @@ Discord user id — users can never see each other's notes.
   one-line synthesis, which only restates retrieved summaries.
   Answers show Tags + Saved date; each query backfills up to 3 missing
   embeddings as a side effect (never breaks search).
+  Ranking is unchanged: `score = cosine_similarity`, threshold 0.15, sorted
+  desc; the baseline eval already ranks top-1 so no title/tag boosts were added.
+  `when` presets (`anytime`/`today`/`this_week`/`this_month`) are pure UTC windows.
+- `/note view` clearly separates `Summary (AI-generated)` / `Original`
+  (verbatim) / `Transcribed text (AI-generated, not original)` (image notes only).
 - Images: text is transcribed (`extracted_text`); if content can't be read
   confidently the note says so instead of hallucinating. Images are
   persisted to the filesystem (`<db-parent>/images/<user>/<id>.ext`);
   `/note view` attaches the file when present. Legacy `mime;Nbytes`
   references stay text-only.
+- Capture warns on exact duplicates only (`Possible duplicate of #N`) —
+  never blocks, merges, or deletes.
+- `/note delete` removes the DB row and removes the stored image file
+  best-effort (cleanup never breaks the reply).
 - Digests group by shared tag/type only — never claims connections.
+  Each item carries `(#id)` for `/note view` navigation.
   Scheduler state (`digest_state`) prevents duplicate sends. The scheduler
   honors `digest_day`/`digest_time`/`timezone`: due when the most recent
   scheduled slot passed since the last send; unknown timezone falls back
@@ -138,7 +151,7 @@ Discord user id — users can never see each other's notes.
 
 ```bash
 uv sync
-uv run pytest            # 125 offline tests, no network
+uv run pytest            # 189 offline tests, no network
 uvx ruff check src tests
 uv run python scripts/smoke.py   # live capture → search → digest (needs key)
 ```

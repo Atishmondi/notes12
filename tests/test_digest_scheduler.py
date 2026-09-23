@@ -91,9 +91,10 @@ def test_build_digest_groups_by_primary_tag_ordered_by_size(conn):
 def test_build_digest_questions_section_and_footer(conn):
     _seed_week(conn)
     d = build_digest(conn, "u1", start_iso=START, end_iso=NOW)
-    assert d["questions"] == ["Why is the sky blue?"]
+    assert d["questions"] == [{"id": 5, "title": "Why is the sky blue?"}]
     assert "QUESTIONS TO REVISIT" in d["text"]
     assert "Why is the sky blue?" in d["text"]
+    assert "• Why is the sky blue? (#5)" in d["text"]
     assert "5 notes · 2 topics" in d["text"]
 
 
@@ -111,6 +112,28 @@ def test_build_digest_empty_week(conn):
     assert d["groups"] == []
     assert "didn't save any notes" in d["text"]
     assert "0 notes · 0 topics" in d["text"]
+
+
+def test_digest_items_carry_ids(conn):
+    _seed_week(conn)
+    d = build_digest(conn, "u1", start_iso=START, end_iso=NOW)
+    # every rendered group bullet carries its note id
+    for g in d["groups"]:
+        for item in g["notes"]:
+            title = item["title"] or "(untitled)"
+            assert f"• {title} (#{item['id']})" in d["text"]
+    # every rendered question line carries its note id
+    assert len(d["questions"]) == 1
+    for q in d["questions"]:
+        assert set(q.keys()) == {"id", "title"}
+        assert isinstance(q["id"], int)
+        assert f"• {q['title']} (#{q['id']})" in d["text"]
+    # empty week unchanged: no ids, same frozen text
+    e = build_digest(conn, "ghost", start_iso=START, end_iso=NOW)
+    assert e["questions"] == []
+    assert "(#" not in e["text"]
+    assert "didn't save any notes" in e["text"]
+    assert "0 notes · 0 topics" in e["text"]
 
 
 def test_split_discord_message_chunk_limits():

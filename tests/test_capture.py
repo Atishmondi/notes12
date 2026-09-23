@@ -348,3 +348,92 @@ def test_backfill_limit_clamped(conn):
     assert backfill_missing_embeddings(conn, "alice", lambda _t: [0.1], limit=1000) == 2
     assert store.list_notes_missing_embeddings(conn, "alice") == []
     assert len(ids) == 3
+
+
+# --- conservative exact-duplicate warnings (warn, never block/merge) ---
+
+
+def test_capture_text_exact_dup_flagged(conn):
+    first = capture_text(conn, "alice", "same words", process_fn=_process(), embed_fn=_embed())
+    assert first["duplicate_of"] is None
+    second = capture_text(conn, "alice", "same words", process_fn=_process(), embed_fn=_embed())
+    assert second["duplicate_of"] == first["note_id"]
+    # Both rows still saved (never blocked/merged).
+    assert second["note_id"] != first["note_id"]
+    text = format_confirmation(second)
+    assert f"Possible duplicate of #{first['note_id']} — delete one if it was accidental." in text
+
+
+def test_capture_text_different_text_no_dup(conn):
+    capture_text(conn, "alice", "first words", process_fn=_process(), embed_fn=_embed())
+    res = capture_text(conn, "alice", "other words", process_fn=_process(), embed_fn=_embed())
+    assert res["duplicate_of"] is None
+    assert "Possible duplicate" not in format_confirmation(res)
+
+
+def test_capture_image_with_hint_dup_flagged(conn):
+    first = capture_image(
+        conn,
+        "alice",
+        b"1234567",
+        mime_type="image/png",
+        text_hint="lunch menu",
+        process_fn=_process(title="Menu"),
+        embed_fn=_embed(),
+    )
+    assert first["duplicate_of"] is None
+    second = capture_image(
+        conn,
+        "alice",
+        b"7654321",
+        mime_type="image/png",
+        text_hint="lunch menu",
+        process_fn=_process(title="Menu"),
+        embed_fn=_embed(),
+    )
+    assert second["duplicate_of"] == first["note_id"]
+    assert f"Possible duplicate of #{first['note_id']}" in format_confirmation(second)
+
+
+def test_capture_image_without_hint_never_queries(conn, monkeypatch):
+    import note124.capture as capture_mod
+
+    calls: list = []
+
+    def _fail_on_call(*_a, **_kw):
+        calls.append(1)
+        raise AssertionError("placeholder images must not query for duplicates")
+
+    monkeypatch.setattr(capture_mod, "find_exact_duplicate", _fail_on_call)
+    res = capture_image(
+        conn,
+        "alice",
+        b"1234567",
+        mime_type="image/png",
+        process_fn=_process(title="Pic"),
+        embed_fn=_embed(),
+    )
+    assert res["duplicate_of"] is None
+    assert calls == []
+    assert "Possible duplicate" not in format_confirmation(res)
+
+
+def test_capture_text_dup_check_failure_still_saves(conn, monkeypatch):
+    import note124.capture as capture_mod
+
+    def _boom(*_a, **_kw):
+        raise sqlite3.OperationalError("dup check down")
+
+    monkeypatch.setattr(capture_mod, "find_exact_duplicate", _boom)
+    res = capture_text(conn, "alice", "hello world", process_fn=_process(), embed_fn=_embed())
+    assert res["duplicate_of"] is None
+    assert res["note_id"] > 0
+    row = note_to_dict(store.get_note(conn, res["note_id"], "alice"))
+    assert row["original_content"] == "hello world"
+
+
+def test_capture_text_cross_user_no_dup(conn):
+    capture_text(conn, "alice", "shared words", process_fn=_process(), embed_fn=_embed())
+    res = capture_text(conn, "bob", "shared words", process_fn=_process(), embed_fn=_embed())
+    assert res["duplicate_of"] is None
+    assert "Possible duplicate" not in format_confirmation(res)
