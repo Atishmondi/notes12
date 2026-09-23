@@ -4,7 +4,7 @@
 # - loads .env into the environment (never prints values)
 # - execs the bot entrypoint
 set -eu
-cd "/Users/atishmondi/Documents/note124"
+cd "/Users/atishmondi/Developer/note124"
 set -a
 # shellcheck disable=SC1091
 . "./.env"

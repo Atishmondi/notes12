@@ -54,7 +54,7 @@ That is everything. There is nothing to install inside Discord itself.
 
 ## 3. HOW TO START NOTE124
 
-You need to start the bot program on a computer. Here is what that means,
+Normally you set this up once with auto-start (see "Keeping Note124 Running Automatically on Mac" below) — you do not need to do these manual steps every time. The manual steps here are still useful for debugging. Here is what manual start means,
 step by step.
 
 **Words you will see, explained simply:**
@@ -69,7 +69,7 @@ step by step.
 **Step 1 — Open a terminal** and go to the project folder:
 
 ```bash
-cd /Users/atishmondi/Documents/note124
+cd /Users/atishmondi/Developer/note124
 ```
 
 Translation: "go into the Note124 folder."
@@ -118,6 +118,112 @@ be written, it prints an error and stops with exit code 2 (translation:
 "something essential is broken, I refuse to run half-working"). If only
 the AI key is missing, it warns you and keeps running in a limited mode:
 notes are still saved, but without AI titles or tags.
+
+---
+
+## Keeping Note124 Running Automatically on Mac
+
+**What this does and why:** without this, the bot only runs while your
+terminal window is open — if you close the terminal or restart your Mac,
+it goes offline and cannot answer in Discord. This setup makes your Mac
+start the bot in the background and keep it running, so you do not have
+to start it by hand every time.
+
+**What is a LaunchAgent, in one sentence:** a LaunchAgent is Mac's
+built-in way to start a program for you when you log in and keep it
+running in the background.
+
+This uses label `com.note124.bot` and creates the file
+`~/Library/LaunchAgents/com.note124.bot.plist` from the included
+template. Safe to re-run — installing again removes the old job first,
+so you never get duplicates.
+
+**Step 1 — Open a terminal** and go to the project folder:
+
+```bash
+cd /Users/atishmondi/Developer/note124
+```
+
+**Step 2 — Install auto-start:**
+
+```bash
+sh scripts/install_launch_agent.sh
+```
+
+Translation: "Mac, please start Note124 for me and keep it running."
+The script uses `sh` because the script starts with `#!/bin/sh`. It
+will print its status, where the logs are, and next steps. No secrets
+are printed or saved into the plist — only file paths.
+
+**How to check it is running:**
+
+```bash
+launchctl print gui/$(id -u)/com.note124.bot | head
+```
+
+Translation, piece by piece:
+
+- `launchctl` — "Mac's tool for background jobs."
+- `print` — "show me the status."
+- `gui/$(id -u)` — "my current login session (`id -u` is just your user
+  number)."
+- `com.note124.bot` — "the bot's name."
+- `| head` — "show only the first lines, to keep it short."
+
+If you see details about the job, it is installed. If you get an error
+like "No such process," it is not running.
+
+**Logs — where they are and how to view them:**
+
+- `~/Library/Logs/note124/bot.out.log`
+- `~/Library/Logs/note124/bot.err.log`
+
+Translation: normal output and error output, in your home folder's log
+folder. To watch them live:
+
+```bash
+tail -f ~/Library/Logs/note124/bot.out.log ~/Library/Logs/note124/bot.err.log
+```
+
+Translation: "`tail -f` means keep showing new lines as they arrive."
+Press `Ctrl-C` to stop watching. The logs stay on disk even after
+uninstall.
+
+**What happens if it crashes:** the Mac tries to start it again
+automatically (`KeepAlive` is on in the template). To avoid a fast
+crash-loop, it waits at least 30 seconds between restarts
+(`ThrottleInterval` is 30 in the template).
+
+**What happens after you restart your Mac:** the bot starts again by
+itself after you log back in (`RunAtLoad` is on in the template).
+
+- You **must be logged in** — this is a per-user background job, so it
+  only runs in your login session.
+- When your Mac is **powered off**, the bot is **not running** and
+  cannot answer in Discord — just like texting a friend whose phone is
+  off.
+- Your `.env` file **stays local** in the project folder. It is not
+  copied into the plist, and uninstalling never deletes it.
+
+**How to stop it:**
+
+```bash
+sh scripts/uninstall_launch_agent.sh
+```
+
+Translation: "Mac, please stop Note124 and remove the auto-start."
+Run this from the project folder, same as install.
+
+**How to uninstall:** same command as stop — there is no separate step:
+
+```bash
+sh scripts/uninstall_launch_agent.sh
+```
+
+This stops the job and removes
+`~/Library/LaunchAgents/com.note124.bot.plist` if it exists. It does
+**not** delete anything else — repo code, `.env`, database, images, and
+logs are left intact. Logs remain at `~/Library/Logs/note124/`.
 
 ---
 
