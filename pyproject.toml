@@ -1,7 +1,7 @@
 [project]
 name = "note124"
-version = "0.1.0"
-description = "Discord-based AI note-taking system (V0 setup only)"
+version = "0.2.0"
+description = "Personal Discord knowledge capture bot"
 readme = "README.md"
 authors = [
     { name = "Atish Mondi", email = "atishmondi@gmail.com" }

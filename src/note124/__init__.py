@@ -1,29 +1,10 @@
-"""Note124 package.
+"""Note124: personal knowledge capture bot for Discord.
 
-V0: locked data contract + Gemini text extraction.
-V1: thin Discord layer over the extraction interface.
-V2: image-bytes extraction via direct Gemini multimodal input.
-Memory: SQLite persistence + concept graph (daily containers + provenance).
+Capture -> Understand -> Tag -> Store -> Rediscover.
 """
 
-from note124.extractor import (
-    DEFAULT_MODEL,
-    GeminiExtractionError,
-    extract_notes,
-    extract_notes_from_image,
-)
-from note124.schema import MapType, Note124Document, Note124Node, Note124Relationship
+from note124.models import AIResult, normalize_tag, normalize_tags
 
-__all__ = [
-    "DEFAULT_MODEL",
-    "GeminiExtractionError",
-    "MapType",
-    "Note124Document",
-    "Note124Node",
-    "Note124Relationship",
-    "__version__",
-    "extract_notes",
-    "extract_notes_from_image",
-]
+__all__ = ["AIResult", "__version__", "normalize_tag", "normalize_tags"]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
